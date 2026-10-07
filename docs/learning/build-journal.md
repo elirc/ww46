@@ -205,6 +205,7 @@ Novel logic files:
 Reviewer focus:
 - `src/repositories/project-repository.ts`, especially `findProjectByIdScoped()` and `updateProjectStatus()`: verify every query touching tenant data includes `organizationId`.
 - `src/services/invite-service.ts`, around `acceptOrganizationInvite()`: verify the transaction updates membership and invite state together.
+  - **Review note:** it does (`:147-184`). The checks that decide whether acceptance is allowed run before the transaction (`:111-145`), and that is what a reviewer should have flagged. See Finding 2 in `docs/architecture/auth-and-permissions.md` (check C7, run).
 - `src/services/organization-service.ts`, around `getOrganizationDashboard()`: verify member dashboards do not fetch admin-only invite data.
 
 Stronger reviewer catch:
@@ -249,4 +250,42 @@ Reviewer focus:
 
 Stronger reviewer catch:
 - A junior reviewer might approve client components that import Prisma enums directly instead of using browser-safe literal contracts.
+
+## Post-build review
+
+This section was added after reading the finished code against the journal above. It records which decisions held up and what each slice's review missed. Evidence uses `path:line`. "Run" refers to the scratch checks in `docs/learning/testing-rationale.md`.
+
+### Did the decisions hold?
+
+| Decision | Held? | Evidence |
+|---|---|---|
+| 1. Prisma | yes | repositories are short and readable; the transaction client is passed down cleanly (`db: DatabaseClient = prisma` in every repository function) |
+| 2. Custom DB sessions | yes, with one rough edge | revocation works (`session-repository.ts:43-56`); the stale-cookie path calls a cookie write from page renders (`auth-service.ts:73-76`), which Next.js does not allow in Server Components |
+| 3. Explicit `organizationId` everywhere | yes | cross-tenant project and invite IDs return 404 (checks C4 and C5, run) |
+| 4. SQLite | yes for local use | nothing in the code depends on SQLite. Two later fixes would be easier on Postgres: a partial unique index for one pending invite per email, and row locks for status transitions |
+
+### What each slice's review missed
+
+**Slice 1 (schema).** The reviewer focus asked whether `organizationId` exists on tenant tables. It does. Nobody asked which business rules the schema enforces. Only two are enforced by constraints: one membership per user per organization, and one project code per organization. "One pending invite per email per organization" is enforced only by application code (`invite-service.ts:52-59`), and that check is racy (check C8, run). The `REVOKED` and `EXPIRED` statuses were modeled but never implemented.
+
+**Slice 2 (auth and policy).** The focus on the platform override was right, and the override does keep a concrete organization ID. Missed: the override exists only in the API guard. Pages resolve organizations through `getOrganizationBySlugForUser()` (`organization-service.ts:31-45`), which has no override. A platform admin therefore gets 404 pages. Also missed: `canViewOrganization()` (`organization-policy.ts:40-42`) was written and never used.
+
+**Slice 3 (repositories and services).** Missed: every service validates before it opens its transaction. For creation flows this is harmless. For the two state-changing flows, invite acceptance and project status transitions, it allows races (checks C7 and C10, run). Also missed: `findPendingInviteByEmail()` ignores `expiresAt`, which makes an expired invite block the email forever (check C9, run).
+
+**Slice 4 (routes and shell).** The order "guard, parse, validate, service" is followed in every tenant route. Missed: `parseJsonBody()` does not handle a malformed body, so it returns 500 (check C12, run). The accept route was shipped without any UI that calls it.
+
+**Slice 5 (client, tests, docs).** The cache-key focus was right: every key includes the organization ID (`use-members.ts:39-40`, `use-projects.ts:24`). Missed: the auth-permission test mocks the guard in a way that cannot detect a wrong `minimumRole`, and no test covers invites. The docs described the sign-in step order and the invite acceptance checks inaccurately. Both are corrected in place in `docs/architecture/request-lifecycle.md` and `docs/learning/flow-traces.md`.
+
+### A plausible Slice 6
+
+If this starter were continued, the smallest slice that closes the verified findings would be:
+
+1. `invite-repository.ts`: add `expiresAt: { gt: new Date() }` to `findPendingInviteByEmail()`, and add `status: PENDING` to the `updateInviteStatus()` filter.
+2. `invite-service.ts`: catch `P2002` in `acceptOrganizationInvite()` and return 409; require `count === 1` from the invite update; check the email before status and expiry.
+3. `project-repository.ts`: include the current status in the update filter. The 409 half is already in place: `project-service.ts:116-118` throws 409 when `count` is not 1, so the filter change alone closes Finding 4.
+4. `parse-request.ts`: map `SyntaxError` to `HttpError(400)`.
+5. A revoke route for invites (see Rung 5 in `docs/learning/guided-reading-path.md`).
+6. Tests 1 to 6 from "Tests worth adding" in `docs/learning/testing-rationale.md`, written first so they fail before the fix.
+
+None of these change the architecture. They tighten checks that are already in the right files.
 

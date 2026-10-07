@@ -47,6 +47,7 @@
 - What calls it: `src/app/api/organizations/[organizationId]/invites/route.ts` and `src/app/api/organizations/[organizationId]/invites/[inviteId]/accept/route.ts`.
 - What it calls: `src/repositories/invite-repository.ts`, `src/repositories/membership-repository.ts`, `src/repositories/user-repository.ts`, `src/repositories/audit-log-repository.ts`, and `src/lib/authorization/organization-policy.ts`.
 - What would break or become insecure if this file were wrong: A user could accept the wrong invite, duplicate memberships could be created, or admins could spam duplicate pending invites.
+- **Correction (what the file guards today):** duplicate memberships are prevented by the database (`@@unique([organizationId, userId])`, `prisma/schema.prisma:88`), not by this file. The file's own "already a member" check (`:138-145`) runs before the transaction and does not stop two concurrent acceptances (check C7, run). Likewise, the duplicate-pending-invite check (`:52-59`) is a read followed by a write and does not stop two concurrent creates (check C8, run). Both checks work for requests that arrive one at a time.
 - What a junior engineer would likely miswrite here: Forgetting the transaction around membership creation plus invite-state update.
 
 ## src/app/api/organizations/[organizationId]/projects/route.ts
@@ -62,4 +63,50 @@
 - What it calls: `src/repositories/organization-repository.ts`, `src/repositories/membership-repository.ts`, `src/repositories/project-repository.ts`, `src/repositories/invite-repository.ts`, and `src/repositories/audit-log-repository.ts`.
 - What would break or become insecure if this file were wrong: The server-rendered shell could show the wrong orgs, or member dashboards could pull admin-only data.
 - What a junior engineer would likely miswrite here: Building the dashboard directly in the page and losing a reusable read-model boundary.
+
+## src/repositories/invite-repository.ts
+- What it does: Owns every invite query: list, pending count, pending-by-email, scoped lookup, create, and scoped status update.
+- What calls it: `src/services/invite-service.ts` and `src/services/organization-service.ts` (the pending count).
+- What it calls: Prisma via `src/lib/db.ts`.
+- What would break or become insecure if this file were wrong: Dropping `organizationId` from `findInviteByIdScoped()` (`:66-87`) or `updateInviteStatus()` (`:105-128`) would let an invite ID from one organization be accepted through another organization's URL, creating a membership in the wrong tenant.
+- What a junior engineer would likely miswrite here: Forgetting the time dimension. `findPendingInviteByEmail()` (`:53-64`) treats "pending" as a status only, so an expired row still counts as pending (Finding 1, check C9, run).
+
+## src/lib/http/api-response.ts and src/lib/http/parse-request.ts
+- What they do: Turn thrown errors into JSON responses, and turn request bodies into validated input.
+- What calls them: Every route handler under `src/app/api/`.
+- What they call: `src/lib/http/http-error.ts`, `zod`, `next/server`.
+- What would break if these files were wrong: Every API status code. A wrong branch order in `handleRouteError()` could turn a 403 into a 500.
+- What a junior engineer would likely miswrite here: Assuming every bad body is a `ZodError`. `request.json()` throws `SyntaxError` first (`parse-request.ts:13`), which becomes 500 (Finding 7, check C12, run).
+
+## src/repositories/session-repository.ts and src/lib/auth/session.ts
+- What they do: Create, find and revoke sessions; build tokens; read and write the cookie.
+- What calls them: `src/services/auth-service.ts` only.
+- What they call: Prisma, `node:crypto`, `next/headers`, `date-fns`.
+- What would break or become insecure if these files were wrong: Dropping `revokedAt: null` or the `expiresAt` filter from `findValidSessionByTokenHash()` (`session-repository.ts:22-29`) would make signed-out and expired sessions valid again. Storing `rawToken` instead of `tokenHash` (`session.ts:24-32`) would turn a read-only database leak into account takeover.
+- What a junior engineer would likely miswrite here: Clearing a cookie from code that may run during a Server Component render. `getCurrentSessionUser()` does exactly this when the cookie is stale (`auth-service.ts:73-76`). See the debugging scenarios in `docs/architecture/auth-and-permissions.md`.
+
+## src/repositories/membership-repository.ts
+- What it does: Finds one membership by the compound key, lists members, creates memberships.
+- What calls it: the organization guard, `invite-service.ts`, `membership-service.ts`, `organization-service.ts`.
+- What it calls: Prisma.
+- What would break or become insecure if this file were wrong: `findMembership()` is the single lookup that decides tenant access for every tenant API route (`require-organization-access.ts:22-25`). If it searched by `userId` only, any member of any organization would pass the guard for every organization.
+- What a junior engineer would likely miswrite here: Using `findFirst({ where: { userId } })` "because the organization is checked later". It is not checked later.
+
+## src/lib/env.ts and src/lib/db.ts
+- What they do: `env.ts` parses three environment variables with defaults (`:9-13`). `db.ts` builds one `PrismaClient` with that URL and reuses it across hot reloads outside production (`:24-28`).
+- What calls them: `db.ts` is imported by every repository. `env.ts` is imported by `db.ts` and `src/lib/auth/session.ts`.
+- What would break if these files were wrong: Everything that touches the database or the session lifetime. Because `env` is parsed at import time (`env.ts:15-19`), a bad `SESSION_TTL_HOURS` (for example `0` or `abc`) makes the first import throw, and every route fails.
+- What a junior engineer would likely miswrite here: Creating a new `PrismaClient` per request. The `globalForPrisma` cache exists to prevent that in development.
+- Also note: `DatabaseClient` (`db.ts:30`) is the union type that lets repository functions accept either the root client or a transaction client. That one type is what makes the "pass `tx` down" pattern in the services work.
+
+## Change impact table
+
+| If you change... | Re-check... |
+|---|---|
+| `membershipRank` or any `can*` helper in `organization-policy.ts` | the route gate table in `auth-and-permissions.md`, and the client copies in `member-access-panel.tsx:13-15` and `project-workspace.tsx:20-22` |
+| `assertValidProjectStatusTransition()` | the UI's `nextSteps` (`project-workspace.tsx:36-41`) and `tests/project-status-transition.test.ts` |
+| any `MembershipRole` or `ProjectStatus` value in `schema.prisma` | `src/lib/contracts/frontend-types.ts`, which duplicates them as string literals for the browser |
+| `createInviteSchema` email transform | the `!==` comparison at `invite-service.ts:134` and `signInSchema` at `auth-schemas.ts:10` |
+| the shape returned by `requireOrganizationAccess()` | every tenant route reads `access.sessionUser.id` and `access.effectiveRole` |
+| `prisma/schema.prisma` | run `pnpm db:reset`, then commit the regenerated `prisma/init.sql` |
 

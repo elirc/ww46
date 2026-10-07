@@ -50,3 +50,53 @@ Where to look: `src/services/organization-service.ts` — `getOrganizationDashbo
 Also see: `src/app/(app)/organizations/[slug]/page.tsx` for the page that consumes the read model.
 Risk if wrong: Pages become query orchestration scripts instead of readable product surfaces.
 
+## How well each concept is actually implemented
+
+The list above says where each concept lives. This section says how complete it is, with evidence. "Run" means reproduced by the scratch checks described in `docs/learning/testing-rationale.md`.
+
+| Concept | Status | Evidence |
+|---|---|---|
+| Service layer | solid | every write route calls exactly one service function; no route touches a repository directly |
+| Repository pattern | solid | every Prisma model query is in `src/repositories/`; services only call `prisma.$transaction()`; `prisma/seed.ts` is a script and queries directly |
+| Zod validation boundary | solid for shape, incomplete for transport | schemas run before services; malformed JSON is not covered and returns 500 (check C12, run) |
+| Auth/session flow | solid | hashed tokens, server-side revocation, expiry filtered in the repository (`src/repositories/session-repository.ts:22-29`) |
+| Role-based access control | solid | guard plus service re-checks; ladder verified (checks C1 and C3, run) |
+| State transitions | rule correct, enforcement racy | `ARCHIVED` is terminal (check C2, run); the check runs before the transaction (check C10, run) |
+| Audit logging | present on all four writes | `invite.created`, `invite.accepted`, `project.created`, `project.status_changed`; sign-in, sign-out and failed attempts are not logged |
+| Multi-tenancy | solid on every ID-bearing query | checks C4 and C5 (run) |
+| Platform admin override | API only | pages have no override path (by reading) |
+| Server-rendered read models | solid | the dashboard page renders only what `getOrganizationDashboard()` returns |
+
+## Transactions
+
+Where to look: `src/services/invite-service.ts:74-103` and `:147-184`, and `src/services/project-service.ts:44-71` and `:106-149`.
+What it shows: each business write and its audit row commit together. Repository functions take an optional `db: DatabaseClient` argument (for example `src/repositories/project-repository.ts:55`) so the service can pass the transaction client `tx` down.
+What it does not show: checks inside the transaction. Every service reads and validates first, then opens the transaction for the writes only. That is why the race findings exist.
+Risk if wrong: a write lands without its audit row, or a check passes on data that changes before the write.
+
+## Database constraints as the last line of defense
+
+Where to look: `prisma/schema.prisma:88` (`Membership` unique) and `:124` (`Project` unique per organization).
+What it shows: when application checks are bypassed by concurrency, the database still refuses the bad row. The membership constraint is what kept a double acceptance down to one membership in check C7 (run).
+What it does not show: friendly errors in every case. `createOrganizationProject()` maps `P2002` to 409 (`src/services/project-service.ts:72-81`). `acceptOrganizationInvite()` does not, so the same kind of violation becomes a 500.
+Risk if wrong: either duplicate rows (no constraint) or confusing 500s (constraint without mapping).
+
+## Not-found instead of forbidden
+
+Where to look: `src/lib/middleware/require-organization-access.ts:54-55`, and the scoped lookups in `project-service.ts:100-102` and `invite-service.ts:122-124`.
+What it shows: a caller outside an organization cannot tell "does not exist" from "not yours". Both give 404.
+Where it is incomplete: invite acceptance checks status and expiry before the email, so a stranger with a valid invite ID can tell pending (403) from accepted or expired (409) (check C6, run).
+Risk if wrong: attackers can enumerate which tenants, projects or invites exist.
+
+## Browser-safe contracts
+
+Where to look: `src/lib/contracts/frontend-types.ts`.
+What it shows: client components use string-literal copies of `MembershipRole` and `ProjectStatus` instead of importing `@prisma/client` into the browser bundle.
+Cost: the values are duplicated, so a schema change must update both places. Nothing checks that they agree.
+
+## Exercises
+
+1. **Spot the concept.** Open `src/services/project-service.ts`. Mark which lines are authorization, which are business rules, which are persistence, and which are audit. Expected: authorization at `:39-41` and `:91-93`; business rule at `:104`; persistence at `:45-53` and `:107-114`, plus the re-read at `:120-126`; the update-count guard at `:116-118`; audit at `:55-68` and `:133-146`; error translation at `:72-81`.
+2. **Find the missing concept.** Which write in the codebase has no audit row? Expected: none of the four API writes are missing one. Sign-in and sign-out write sessions but no audit rows, and the seed writes two `organization.seeded` rows directly (`prisma/seed.ts:218-238`).
+3. **Break and observe.** In a scratch copy, remove `organizationId` from `findProjectByIdScoped()`. Which shipped test fails? Expected: `tests/tenant-isolation.test.ts`, and only that one. Then remove `organizationId` from `updateProjectStatus()` instead. Expected: no shipped test fails, because nothing pins that query.
+
